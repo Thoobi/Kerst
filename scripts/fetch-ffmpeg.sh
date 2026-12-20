@@ -29,7 +29,14 @@ case "$TARGET" in
   x86_64-pc-windows-msvc)
     name="ffmpeg-n${FFMPEG_VERSION}-latest-win64-lgpl-${FFMPEG_VERSION}"
     curl -fsSL --retry 3 -o "$WORK/f.zip" "$BTBN/$name.zip"
-    unzip -q "$WORK/f.zip" -d "$WORK"
+    # Windows runners no longer ship unzip, and Git Bash's own tar is GNU tar,
+    # which cannot read zips. Windows' tar.exe (bsdtar) can; it is native, so
+    # it takes Windows paths.
+    if command -v unzip >/dev/null; then
+      unzip -q "$WORK/f.zip" -d "$WORK"
+    else
+      "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$WORK/f.zip")" -C "$(cygpath -w "$WORK")"
+    fi
     cp "$WORK/$name/bin/ffmpeg.exe" "$OUT_DIR/ffmpeg-$TARGET.exe"
     ;;
   aarch64-apple-darwin | x86_64-apple-darwin)

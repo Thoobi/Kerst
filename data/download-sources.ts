@@ -225,7 +225,11 @@ async function fetchTranslation(entry: (typeof FREE_TRANSLATIONS)[number]): Prom
     await downloadFile(`https://ebible.org/Scriptures/${entry.ebible}_vpl.zip`, zipDest)
     const head = new Uint8Array(await Bun.file(zipDest).slice(0, 4).arrayBuffer())
     if (!isZip(head)) throw new Error("the server sent something other than a zip file")
-    const proc = Bun.spawn(["unzip", "-p", zipDest, `${entry.ebible}_vpl.txt`], {
+    const member = `${entry.ebible}_vpl.txt`
+    // Without unzip (Windows runners), Windows' tar reads zips; -O prints the
+    // member like unzip -p.
+    const args = Bun.which("unzip") ? ["unzip", "-p", zipDest, member] : ["tar", "-xOf", zipDest, member]
+    const proc = Bun.spawn(args, {
       stdout: "pipe",
       stderr: "inherit",
     })
