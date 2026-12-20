@@ -201,11 +201,15 @@ pub async fn open_broadcast_window(
     );
 
     // Reuse the window if it already exists (e.g. hidden for NDI), otherwise
-    // create it hidden and without geometry: the builder's position/inner_size
-    // take logical pixels, so passing the monitor's physical values gets
-    // re-multiplied by the scale factor on scaled displays (Windows commonly
-    // runs 125-150%), pushing the window off the target monitor. Physical
-    // setters after the fact are unambiguous on both paths.
+    // create it hidden, windowed and without geometry. Not fullscreen: a
+    // window made fullscreen at creation goes fullscreen on whichever screen
+    // the system picks (the operator's), and moving a fullscreen window to the
+    // TV afterwards is ignored or leaves it half-drawn. No geometry: the
+    // builder's position/inner_size take logical pixels, so passing the
+    // monitor's physical values gets re-multiplied by the scale factor on
+    // scaled displays (Windows commonly runs 125-150%), pushing the window
+    // off the target monitor. Physical setters after the fact are
+    // unambiguous on both paths.
     let window = if let Some(window) = app.get_webview_window(&label) {
         log::info!("open_broadcast_window: reusing existing window '{label}'");
         window
@@ -218,12 +222,10 @@ pub async fn open_broadcast_window(
         )
         .title(title.unwrap_or_else(|| "Litdeck Output".to_string()))
         .visible(false)
-        .decorations(true)
         .always_on_top(false)
         .skip_taskbar(false)
         .focused(false)
         .decorations(false)
-        .fullscreen(true)
         .minimizable(false)
         .background_throttling(BackgroundThrottlingPolicy::Disabled)
         .build()
@@ -235,6 +237,11 @@ pub async fn open_broadcast_window(
         window
     };
 
+    // Leave fullscreen before moving a reused window: fullscreen pins it to
+    // the screen it is on.
+    if window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+    }
     window
         .set_position(tauri::Position::Physical(tauri::PhysicalPosition {
             x: pos.x,
@@ -260,10 +267,51 @@ pub async fn open_broadcast_window(
         log::error!("open_broadcast_window: show failed: {e}");
         e.to_string()
     })?;
+    fullscreen_on_monitor(&window, monitor_index)?;
     let _ = window.set_focus();
     log::info!("open_broadcast_window: '{label}' shown at ({},{}) {}x{}", pos.x, pos.y, size.width, size.height);
 
     Ok(())
+}
+
+/// Fill the chosen screen with the window, after it is shown on it.
+///
+/// Linux: ask GTK for that monitor by number (`available_monitors` lists GDK's
+/// monitors in the same order). This is the only placement Wayland honours:
+/// it ignores a window moving itself, so without it the output goes
+/// fullscreen on the operator's screen while the TV shows the desktop.
+/// Elsewhere the window already sits on the target screen, and plain
+/// fullscreen takes the screen the window is on.
+fn fullscreen_on_monitor(window: &WebviewWindow, monitor_index: usize) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::{GtkWindowExt, WidgetExt};
+        let index = i32::try_from(monitor_index).map_err(|e| e.to_string())?;
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || match target.gtk_window() {
+                Ok(gtk_window) => {
+                    let screen = WidgetExt::screen(&gtk_window).or_else(gtk::gdk::Screen::default);
+                    match screen {
+                        Some(screen) => gtk_window.fullscreen_on_monitor(&screen, index),
+                        None => gtk_window.fullscreen(),
+                    }
+                }
+                Err(e) => log::error!("open_broadcast_window: no GTK window to fullscreen: {e}"),
+            })
+            .map_err(|e| {
+                log::error!("open_broadcast_window: fullscreen failed: {e}");
+                e.to_string()
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = monitor_index;
+        window.set_fullscreen(true).map_err(|e| {
+            log::error!("open_broadcast_window: fullscreen failed: {e}");
+            e.to_string()
+        })
+    }
 }
 
 /// Async on purpose — `Window::hide`/`close` also round-trip through the
