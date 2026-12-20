@@ -155,8 +155,11 @@ async function unzip(
   destDir: string,
   exclude: string[] = []
 ): Promise<void> {
-  const args = ["unzip", "-o", zipPath, "-d", destDir]
-  if (exclude.length > 0) args.push("-x", ...exclude)
+  // Windows runners no longer ship `unzip`; Windows' own tar (bsdtar, in
+  // System32 since Windows 10) reads zips and overwrites by default.
+  const args = Bun.which("unzip")
+    ? ["unzip", "-o", zipPath, "-d", destDir, ...(exclude.length > 0 ? ["-x", ...exclude] : [])]
+    : ["tar", "-xf", zipPath, "-C", destDir, ...exclude.flatMap((pattern) => ["--exclude", pattern])]
   const proc = Bun.spawn(args, { stdout: "inherit", stderr: "inherit" })
   const exitCode = await proc.exited
   if (exitCode !== 0) {
