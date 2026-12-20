@@ -189,37 +189,33 @@ pub async fn open_broadcast_window(
         msg
     })?;
 
-    let pos = monitor.position();
-    let size = monitor.size();
+    let pos = *monitor.position();
+    let size = *monitor.size();
+    let scale = monitor.scale_factor();
     log::info!(
-        "open_broadcast_window: target monitor pos=({},{}) size={}x{} scale={}",
+        "open_broadcast_window: target monitor pos=({},{}) size={}x{} scale={scale}",
         pos.x,
         pos.y,
         size.width,
         size.height,
-        monitor.scale_factor()
     );
 
-    // Reuse the window if it already exists (e.g. hidden for NDI), otherwise
-    // create it hidden, windowed and without geometry. Not fullscreen: a
-    // window made fullscreen at creation goes fullscreen on whichever screen
-    // the system picks (the operator's), and moving a fullscreen window to the
-    // TV afterwards is ignored or leaves it half-drawn. No geometry: the
-    // builder's position/inner_size take logical pixels, so passing the
-    // monitor's physical values gets re-multiplied by the scale factor on
-    // scaled displays (Windows commonly runs 125-150%), pushing the window
-    // off the target monitor. Physical setters after the fact are
-    // unambiguous on both paths.
-    let window = if let Some(window) = app.get_webview_window(&label) {
-        log::info!("open_broadcast_window: reusing existing window '{label}'");
-        window
-    } else {
-        log::info!("open_broadcast_window: creating window '{label}'");
-        let window = WebviewWindowBuilder::new(
-            &app,
-            &label,
-            WebviewUrl::App(window_url(&output_id).into()),
-        )
+    let window = place_fullscreen(&app, &label, &output_id, title, pos, size, scale).await?;
+    // A window created hidden for NDI has skip_taskbar(true); make sure the
+    // visible projector is reachable from the taskbar either way.
+    let _ = window.set_skip_taskbar(false);
+    let _ = window.set_focus();
+    log::info!("open_broadcast_window: '{label}' shown on monitor {monitor_index} at ({},{}) {}x{}", pos.x, pos.y, size.width, size.height);
+    Ok(())
+}
+
+fn output_window_builder<'a>(
+    app: &'a tauri::AppHandle,
+    label: &str,
+    output_id: &str,
+    title: Option<String>,
+) -> WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    WebviewWindowBuilder::new(app, label, WebviewUrl::App(window_url(output_id).into()))
         .title(title.unwrap_or_else(|| "Litdeck Output".to_string()))
         .visible(false)
         .always_on_top(false)
@@ -228,90 +224,108 @@ pub async fn open_broadcast_window(
         .decorations(false)
         .minimizable(false)
         .background_throttling(BackgroundThrottlingPolicy::Disabled)
+}
+
+/// Linux and macOS: create the window fullscreen with a position inside the
+/// target monitor. Tauri then makes it fullscreen on that monitor, the one
+/// placement Wayland honours (it ignores a window moving itself), and the
+/// window's own fullscreen state stays true. A window made fullscreen with no
+/// position goes fullscreen on whichever screen the system picks (the
+/// operator's) and cannot be moved to the TV after.
+///
+/// An open window cannot be sent to another monitor that way, so it is
+/// destroyed and made again; the output page re-syncs when it loads.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn place_fullscreen(
+    app: &tauri::AppHandle,
+    label: &str,
+    output_id: &str,
+    title: Option<String>,
+    pos: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    scale: f64,
+) -> Result<WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(label) {
+        log::info!("open_broadcast_window: replacing existing window '{label}'");
+        existing.destroy().map_err(|e| e.to_string())?;
+        // Destroying finishes on the main thread; the label stays taken until then.
+        for _ in 0..100 {
+            if app.get_webview_window(label).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    // The builder takes logical pixels; Tauri turns them back into physical
+    // with this monitor's scale to find it. Aim at its centre.
+    let centre_x = (f64::from(pos.x) + f64::from(size.width) / 2.0) / scale;
+    let centre_y = (f64::from(pos.y) + f64::from(size.height) / 2.0) / scale;
+    let window = output_window_builder(app, label, output_id, title)
+        .position(centre_x, centre_y)
+        .fullscreen(true)
         .build()
         .map_err(|e| {
+            log::error!("open_broadcast_window: window build failed: {e}");
+            e.to_string()
+        })?;
+    keep_running_when_hidden(&window);
+    window.show().map_err(|e| {
+        log::error!("open_broadcast_window: show failed: {e}");
+        e.to_string()
+    })?;
+    Ok(window)
+}
+
+/// Windows: fullscreen takes the monitor the window is on, so move it there
+/// windowed first, then go fullscreen. Physical setters, because the
+/// builder's position/size are logical and scaled displays (125-150% is
+/// common) would push the window off the target monitor.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+async fn place_fullscreen(
+    app: &tauri::AppHandle,
+    label: &str,
+    output_id: &str,
+    title: Option<String>,
+    pos: tauri::PhysicalPosition<i32>,
+    size: tauri::PhysicalSize<u32>,
+    _scale: f64,
+) -> Result<WebviewWindow, String> {
+    let window = if let Some(window) = app.get_webview_window(label) {
+        log::info!("open_broadcast_window: reusing existing window '{label}'");
+        // Fullscreen pins a window to its monitor; leave it to move.
+        if window.is_fullscreen().unwrap_or(false) {
+            let _ = window.set_fullscreen(false);
+        }
+        window
+    } else {
+        let window = output_window_builder(app, label, output_id, title).build().map_err(|e| {
             log::error!("open_broadcast_window: window build failed: {e}");
             e.to_string()
         })?;
         keep_running_when_hidden(&window);
         window
     };
-
-    // Leave fullscreen before moving a reused window: fullscreen pins it to
-    // the screen it is on.
-    if window.is_fullscreen().unwrap_or(false) {
-        let _ = window.set_fullscreen(false);
-    }
     window
-        .set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-            x: pos.x,
-            y: pos.y,
-        }))
+        .set_position(tauri::Position::Physical(pos))
         .map_err(|e| {
             log::error!("open_broadcast_window: set_position failed: {e}");
             e.to_string()
         })?;
     window
-        .set_size(tauri::Size::Physical(tauri::PhysicalSize {
-            width: size.width,
-            height: size.height,
-        }))
+        .set_size(tauri::Size::Physical(size))
         .map_err(|e| {
             log::error!("open_broadcast_window: set_size failed: {e}");
             e.to_string()
         })?;
-    // A window created hidden for NDI has skip_taskbar(true); make sure the
-    // visible projector is reachable from the taskbar either way.
-    let _ = window.set_skip_taskbar(false);
     window.show().map_err(|e| {
         log::error!("open_broadcast_window: show failed: {e}");
         e.to_string()
     })?;
-    fullscreen_on_monitor(&window, monitor_index)?;
-    let _ = window.set_focus();
-    log::info!("open_broadcast_window: '{label}' shown at ({},{}) {}x{}", pos.x, pos.y, size.width, size.height);
-
-    Ok(())
-}
-
-/// Fill the chosen screen with the window, after it is shown on it.
-///
-/// Linux: ask GTK for that monitor by number (`available_monitors` lists GDK's
-/// monitors in the same order). This is the only placement Wayland honours:
-/// it ignores a window moving itself, so without it the output goes
-/// fullscreen on the operator's screen while the TV shows the desktop.
-/// Elsewhere the window already sits on the target screen, and plain
-/// fullscreen takes the screen the window is on.
-fn fullscreen_on_monitor(window: &WebviewWindow, monitor_index: usize) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        use gtk::prelude::{GtkWindowExt, WidgetExt};
-        let index = i32::try_from(monitor_index).map_err(|e| e.to_string())?;
-        let target = window.clone();
-        window
-            .run_on_main_thread(move || match target.gtk_window() {
-                Ok(gtk_window) => {
-                    let screen = WidgetExt::screen(&gtk_window).or_else(gtk::gdk::Screen::default);
-                    match screen {
-                        Some(screen) => gtk_window.fullscreen_on_monitor(&screen, index),
-                        None => gtk_window.fullscreen(),
-                    }
-                }
-                Err(e) => log::error!("open_broadcast_window: no GTK window to fullscreen: {e}"),
-            })
-            .map_err(|e| {
-                log::error!("open_broadcast_window: fullscreen failed: {e}");
-                e.to_string()
-            })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = monitor_index;
-        window.set_fullscreen(true).map_err(|e| {
-            log::error!("open_broadcast_window: fullscreen failed: {e}");
-            e.to_string()
-        })
-    }
+    window.set_fullscreen(true).map_err(|e| {
+        log::error!("open_broadcast_window: fullscreen failed: {e}");
+        e.to_string()
+    })?;
+    Ok(window)
 }
 
 /// Async on purpose — `Window::hide`/`close` also round-trip through the

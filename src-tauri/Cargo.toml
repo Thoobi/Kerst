@@ -100,7 +100,6 @@ tauri-plugin-updater = "~2.12"
 # `commands::broadcast::keep_running_when_hidden`.
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2.0.2"
-gtk = "0.18"
 libc = "0.2"
 
 # whisper.cpp built at -O0 transcribes ~20x slower than real time; keep it optimized in dev.

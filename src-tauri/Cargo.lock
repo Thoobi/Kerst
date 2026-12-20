@@ -2589,7 +2589,6 @@ dependencies = [
  "dotenvy",
  "fontdb",
  "futures-util",
- "gtk",
  "libc",
  "litdeck-api",
  "litdeck-audio",
